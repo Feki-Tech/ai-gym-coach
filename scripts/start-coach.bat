@@ -1,7 +1,7 @@
 @echo off
 rem One-click coach server for the iPhone app (docs/IOS.md section 8).
 rem Starts Ollama, makes sure the model is there, then runs coach_server.py.
-cd /d "%~dp0"
+cd /d "%~dp0.."
 
 where ollama >nul 2>nul
 if errorlevel 1 (

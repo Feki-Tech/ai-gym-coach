@@ -360,6 +360,18 @@ class LLMClient:
             rec["total_s"] = round(time.monotonic() - t0, 3)
             coach_ops.trace("llm_call", **rec)
 
+    def reachable(self, timeout: float = 3.0) -> tuple[bool, str]:
+        """(backend answers?, reason if not) — lists the models, no inference."""
+        req = urllib.request.Request(
+            self.base_url + "/models",
+            headers={"Authorization": f"Bearer {self.api_key}"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                resp.read(1)
+            return True, ""
+        except (OSError, ValueError) as e:      # URLError is an OSError
+            return False, str(e)[:120]
+
     def warm_up(self):
         """Pull the model into memory so the first real answer is instant.
 
@@ -858,8 +870,8 @@ class ChatCoach:
         # blocks (fingerprint stays stable) but before the per-call tail
         parts.append(f"THIS SESSION'S APP CODE: #{self.nonce}")
         parts.append("RECENT SESSIONS (most recent last):\n"
-                     + progress_summary(self.log_path))
-        overview = history_overview(self.log_path)
+                     + coach_ops.neutralize(progress_summary(self.log_path)))
+        overview = coach_ops.neutralize(history_overview(self.log_path) or "")
         if overview:
             parts.append("PER-EXERCISE OVERVIEW (whole history):\n" + overview)
         if self.profile is not None:

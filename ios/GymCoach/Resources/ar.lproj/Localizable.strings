@@ -138,6 +138,7 @@
 "Estimated 1RM" = "1RM المقدّر";
 "Personal records" = "الأرقام القياسية الشخصية";
 "Pairing code rejected — check the code printed by coach_server.py." = "رُفض رمز الاقتران — تحقق من الرمز الذي يطبعه coach_server.py.";
+"Too many wrong pairing codes — wait a moment, then check the code." = "محاولات كثيرة برموز اقتران خاطئة — انتظر قليلًا ثم تحقق من الرمز.";
 "Microphone or speech recognition not allowed — enable both in Settings." = "الميكروفون أو التعرف على الكلام غير مسموح — فعّل كليهما في الإعدادات.";
 
 /* Hands-free mic + devices */

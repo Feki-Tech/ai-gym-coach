@@ -138,6 +138,7 @@
 "Estimated 1RM" = "1RM estimé";
 "Personal records" = "Records personnels";
 "Pairing code rejected — check the code printed by coach_server.py." = "Code d'association refusé — vérifiez le code affiché par coach_server.py.";
+"Too many wrong pairing codes — wait a moment, then check the code." = "Trop de codes d'association erronés — patientez un instant, puis vérifiez le code.";
 "Microphone or speech recognition not allowed — enable both in Settings." = "Micro ou reconnaissance vocale non autorisés — activez les deux dans Réglages.";
 
 /* Hands-free mic + devices */

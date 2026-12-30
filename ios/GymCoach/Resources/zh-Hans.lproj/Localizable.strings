@@ -138,6 +138,7 @@
 "Estimated 1RM" = "估算 1RM";
 "Personal records" = "个人纪录";
 "Pairing code rejected — check the code printed by coach_server.py." = "配对码被拒绝——请检查 coach_server.py 打印的配对码。";
+"Too many wrong pairing codes — wait a moment, then check the code." = "配对码错误次数过多——请稍候，然后检查配对码。";
 "Microphone or speech recognition not allowed — enable both in Settings." = "未允许麦克风或语音识别——请在「设置」中同时开启。";
 
 /* Hands-free mic + devices */

@@ -92,6 +92,8 @@ final class CoachClient: ObservableObject {
             let (data, resp) = try await URLSession.shared.data(for: try request("/health"))
             guard let code = (resp as? HTTPURLResponse)?.statusCode else { throw URLError(.badServerResponse) }
             if code == 401 { throw CoachClientError.unauthorized }
+            if code == 429 { throw CoachClientError.lockedOut }
+            if code != 200 { throw URLError(.badServerResponse) }
             health = try JSONDecoder().decode(CoachHealth.self, from: data)
             lastError = nil
             return true
@@ -141,6 +143,7 @@ final class CoachClient: ObservableObject {
                     let (bytes, resp) = try await URLSession.shared.bytes(for: req)
                     let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                     if code == 401 { cont.yield(.error(CoachClientError.unauthorized.message)); cont.finish(); return }
+                    if code == 429 { cont.yield(.error(CoachClientError.lockedOut.message)); cont.finish(); return }
                     if code != 200 { cont.yield(.error("HTTP \(code)")); cont.finish(); return }
                     for try await line in bytes.lines {
                         guard line.hasPrefix("data: "),
@@ -168,9 +171,11 @@ final class CoachClient: ObservableObject {
 
 enum CoachClientError: Error {
     case unauthorized
+    case lockedOut
     var message: String {
         switch self {
         case .unauthorized: return NSLocalizedString("Pairing code rejected — check the code printed by coach_server.py.", comment: "")
+        case .lockedOut: return NSLocalizedString("Too many wrong pairing codes — wait a moment, then check the code.", comment: "")
         }
     }
 }

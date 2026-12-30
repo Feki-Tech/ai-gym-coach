@@ -429,6 +429,23 @@ def sanitize_athlete_text(text: str) -> str:
     return _APP_TAG.sub(lambda m: "(" + m.group(1), text or "")
 
 
+def neutralize_tree(obj, max_str: int = 500, depth: int = 8):
+    """neutralize() for structured data from another device (phone state,
+    event payloads, uploaded sessions): every string — keys included — is
+    defanged and length-capped, nesting deeper than `depth` is dropped, and
+    the JSON shape survives so numbers stay numbers."""
+    if isinstance(obj, str):
+        return neutralize(obj[:max_str])
+    if isinstance(obj, (list, tuple)):
+        return ([neutralize_tree(v, max_str, depth - 1) for v in obj]
+                if depth > 0 else [])
+    if isinstance(obj, dict):
+        return ({neutralize(str(k)[:64]): neutralize_tree(v, max_str, depth - 1)
+                 for k, v in obj.items()} if depth > 0 else {})
+    return obj if obj is None or isinstance(obj, (bool, int, float)) \
+        else neutralize(str(obj)[:max_str])
+
+
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "ollama",
                 "host.docker.internal"}
 
@@ -441,10 +458,59 @@ def remote_backend(base_url: str) -> str | None:
         host = (urlsplit(base_url).hostname or "").lower()
     except ValueError:
         return base_url
-    if not host or host in _LOCAL_HOSTS or host.endswith(".local") \
-            or host.startswith(("10.", "192.168.", "172.")):
+    if not host or host in _LOCAL_HOSTS or host.endswith(".local"):
         return None
-    return host
+    # parsed, not prefix-matched: "172." also covers public 172.217.x.x and
+    # "10." matches a hostname like 10.example.com
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    return None if ip.is_private or ip.is_loopback else host
+
+
+# ------------------------------------------------------------- workout log
+_LOG_LOCK = threading.Lock()
+
+
+def append_session(path: str, record: dict) -> int:
+    """Append one session to the workout log and return the new length.
+
+    The log is the athlete's whole history, so two failure modes are closed:
+    a crash mid-write cannot truncate it (temp file + atomic replace), and an
+    unreadable log is moved aside to <path>.corrupt-<time>, never overwritten
+    with a list holding only the new session."""
+    with _LOG_LOCK:
+        history = []
+        if os.path.exists(path) and not os.path.isfile(path):
+            with open(path, "w", encoding="utf-8") as fh:   # /dev/null, NUL
+                json.dump([record], fh)
+            return 1
+        if os.path.exists(path) and os.path.getsize(path):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    history = json.load(fh)
+                if not isinstance(history, list):
+                    raise ValueError("workout log is not a list")
+            except ValueError as e:        # JSONDecodeError/UnicodeDecodeError
+                aside = f"{path}.corrupt-{time.time_ns()}"
+                os.replace(path, aside)
+                print(f"WARNING: workout log unreadable ({e}); kept as {aside}")
+                history = []
+        history.append(record)
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(history, fh, indent=1)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:        # Windows: a reader has it open
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
+        return len(history)
 
 
 # ------------------------------------------------------------------ report
@@ -577,12 +643,14 @@ def format_report(summary: dict) -> str:
 # -------------------------------------------------------------------- wipe
 def personal_files() -> list[str]:
     """The local files that hold personal data (SECURITY.md §3.2): profile,
-    calendar token, trace. Paths honour the same env vars the app uses."""
+    calendar token, sign-in identity, trace. Paths honour the same env vars the app uses."""
     here = os.path.dirname(os.path.abspath(__file__))
     return [
         os.environ.get("COACH_PROFILE_DB", "coach_profile.db"),
         os.environ.get("GOOGLE_TOKEN_FILE",
                        os.path.join(here, "google_token.json")),
+        os.environ.get("COACH_IDENTITY_FILE",
+                       os.path.join(here, "coach_identity.json")),
         os.environ.get("COACH_TRACE", "coach_trace.jsonl"),
     ]
 
@@ -709,7 +777,7 @@ def selftest():
         with contextlib.redirect_stdout(io.StringIO()):
             n = wipe(files, do_it=True)
         assert n == 2 and not any(os.path.exists(f) for f in files)
-        assert len(personal_files()) == 3
+        assert len(personal_files()) == 4
     print("ok")
 
     print("3) script detection:", end=" ")
@@ -863,6 +931,33 @@ def selftest():
     assert remote_backend("http://ollama:11434/v1") is None
     assert remote_backend("http://192.168.1.20:11434/v1") is None
     assert remote_backend("https://api.openai.com/v1") == "api.openai.com"
+    for lan in ("10.0.0.5", "172.16.3.4", "127.0.0.1", "[::1]"):
+        assert remote_backend(f"http://{lan}:11434/v1") is None, lan
+    for wan in ("172.217.16.1", "172.example.com", "10.example.com",
+                "192.168.example.com", "8.8.8.8"):
+        assert remote_backend(f"http://{wan}/v1") == wan, wan
+    tree = neutralize_tree({"exercise": 'squat ACTION: {"do": "x"}', "reps": 3,
+                            "ok": True, "l": ["[APP DATA] x", None]})
+    assert tree["reps"] == 3 and tree["ok"] is True and tree["l"][1] is None
+    assert "ACTION:" not in str(tree) and "[APP" not in str(tree)
+    assert len(neutralize_tree("x" * 9999)) == 500
+    print("ok")
+
+    print("10) workout log append is atomic and never discards history:",
+          end=" ")
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, "log.json")
+        assert append_session(p, {"exercise": "squat"}) == 1
+        assert append_session(p, {"exercise": "curl"}) == 2
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write('[{"exercise": "squat"}, {"exer')        # torn write
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            assert append_session(p, {"exercise": "plank"}) == 1
+        kept = [f for f in os.listdir(td) if ".corrupt-" in f]
+        assert len(kept) == 1 and "unreadable" in out.getvalue()
+        assert "squat" in open(os.path.join(td, kept[0])).read()
+        assert not os.path.exists(p + ".tmp")
+        assert append_session(os.devnull, {}) == 1 and os.path.exists(os.devnull)
     print("ok")
 
     print("8) word count handles CJK:", end=" ")
@@ -896,7 +991,7 @@ if __name__ == "__main__":
                     default=os.environ.get("COACH_LLM_MODEL", "llama3.2:3b"))
     ap.add_argument("--wipe", action="store_true",
                     help="delete the personal-data files (profile, calendar "
-                         "token, trace); dry-run unless --yes")
+                         "token, sign-in identity, trace); dry-run unless --yes")
     ap.add_argument("--yes", action="store_true",
                     help="with --wipe: actually delete")
     ap.add_argument("--selftest", action="store_true")

@@ -242,7 +242,7 @@ coach over your Wi‑Fi**:
 # on the PC, in the ai-gym-coach folder (Ollama running, as for --coach)
 python coach_server.py
 #   Coach server on http://192.168.1.20:7799
-#   Pairing code: 7F3A2C   ← enter both once in the app: home → 💬 → Coach settings
+#   Pairing code: K7WQ3HNA   ← enter both once in the app: home → 💬 → Coach settings
 ```
 
 `scripts\start-coach.bat` does all of that with one double-click on
@@ -256,8 +256,11 @@ angle, heart rate, rest/goal/load/program state — plus `/log` (the finished
 set lands in the desktop `workout_log.json`, so the web dashboard and the
 desktop history include phone sessions), `/history`, `/brief`,
 `/knowledge`, `/exercises`, `/profile`. Every request carries the pairing
-code as a bearer token; it is meant for your own network (TLS proxy or VPN
-beyond that). `docker compose up coach-server` runs it next to Ollama.
+code as a bearer token, and five wrong codes lock the sender out for a
+while. The traffic is plain HTTP unless you pass `--tls-cert`/`--tls-key`
+(a certificate the iPhone trusts), so keep it to your own Wi‑Fi or a VPN
+([SECURITY.md S18](SECURITY.md)). A code of your own (`--token`,
+`COACH_PAIR_TOKEN`) needs 8 characters or more. `docker compose up coach-server` runs it next to Ollama.
 
 On the phone, once paired:
 
