@@ -91,8 +91,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         }
 
         // optional trained classifier: export on the desktop with
-        // `python pose_coach.py --export-model classifier.json`, then
-        // `adb push classifier.json /data/data/com.fekitech.gymcoach/files/`
+        // `python pose_coach.py --export-model classifier.json`, then copy it
+        // into the app's files dir with run-as (android/README.md)
         mlModel = runCatching {
             File(filesDir, "classifier.json").takeIf { it.exists() }
                 ?.let { com.fekitech.gymcoach.core.tinyMlpFromJson(it.readText()) }

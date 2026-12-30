@@ -26,6 +26,15 @@ Every CI run on `main` builds a sideloadable APK:
    Samsung shows an extra "unsafe app blocked" dialog: More details →
    Install anyway (it is the debug-signed build, not a store build).
 
+**Updates need a stable signature.** Android refuses an APK signed with a
+different key than the installed one, and without a project key every CI run
+signs with its own. Run `bash scripts/android-signing-setup.sh` once (Git Bash
+works): it creates the key in `~/.gymcoach/`, outside the repo, and stores it
+as the CI secrets `ANDROID_KEYSTORE_B64` / `ANDROID_KEYSTORE_PASSWORD`. Back
+that folder up — a lost key means uninstalling (and losing the app's log)
+before the next update. A build signed with a throwaway key has to be
+uninstalled once as well.
+
 iPhones cannot sideload an APK, and this Kotlin app doesn't run on iOS.
 The store-free path on iPhone is the existing SwiftUI app via **TestFlight**
 (`.github/workflows/testflight.yml`, docs/IOS.md) — install the TestFlight
@@ -56,8 +65,12 @@ it into the app:
 ```bash
 python pose_coach.py --train-classifier                 # desktop, gated
 python pose_coach.py --export-model classifier.json     # portable weights
-adb push classifier.json /data/data/com.fekitech.gymcoach/files/
+adb push classifier.json /data/local/tmp/               # app must have run once
+adb shell "cat /data/local/tmp/classifier.json | run-as com.fekitech.gymcoach sh -c 'cat > files/classifier.json'"
 ```
+
+(`run-as` works because the sideload build is debuggable; a phone that is not
+rooted refuses a direct push into the app's data directory.)
 
 On the next launch auto-detect switches from the rule tier to the MLP
 (`MlDetector`, same sliding window and 3-agreeing-votes lock-in); without
