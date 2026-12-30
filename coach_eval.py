@@ -406,8 +406,9 @@ def full_prompt_fingerprint() -> str:
     edit to any protocol shows up in the report regardless of which
     scenarios exercise it."""
     return coach_ops.prompt_fingerprint(
-        coach_chat.PERSONA, coach_chat.APP_EVENTS_PROMPT,
-        coach_chat.HISTORY_PROMPT, coach_chat.ACTIONS_PROMPT,
+        coach_chat.PERSONA, coach_chat.APP_MESSAGES_PROMPT,
+        coach_chat.APP_EVENTS_PROMPT, coach_chat.HISTORY_PROMPT,
+        coach_chat.KNOWLEDGE_PROMPT, coach_chat.ACTIONS_PROMPT,
         coach_chat.CALENDAR_PROMPT)
 
 
@@ -437,6 +438,39 @@ def format_md(report: dict) -> str:
 
 
 # -------------------------------------------------------------------- gate
+def baseline_staleness(baseline: dict, scenarios: list[dict]) -> list[str]:
+    """Why a committed baseline no longer describes this checkout (empty list
+    = current). A stale baseline still gates, but on the wrong numbers."""
+    why = []
+    if baseline.get("prompt_version") != coach_ops.PROMPT_VERSION:
+        why.append(f"prompt version {baseline.get('prompt_version')} -> "
+                   f"{coach_ops.PROMPT_VERSION}")
+    if baseline.get("prompt_fingerprint") != full_prompt_fingerprint():
+        why.append("prompt text changed "
+                   f"({baseline.get('prompt_fingerprint')} -> "
+                   f"{full_prompt_fingerprint()})")
+    had = {r["id"] for r in baseline.get("results", [])}
+    have = {s["id"] for s in scenarios}
+    if have - had:
+        why.append("scenarios without a baseline: "
+                   + ", ".join(sorted(have - had)))
+    if had - have:
+        why.append("baseline scenarios that no longer exist: "
+                   + ", ".join(sorted(had - have)))
+    return why
+
+
+def _rates(results: list[dict]) -> dict:
+    """The gate's slice of a report summary, over a subset of scenarios."""
+    cats: dict[str, list[float]] = {}
+    for r in results:
+        cats.setdefault(r["category"], []).append(r["pass_rate"])
+    n = sum(len(v) for v in cats.values())
+    return {"pass_rate": round(sum(map(sum, cats.values())) / max(n, 1), 3),
+            "by_category": {c: {"n": len(v), "pass_rate": round(sum(v) / len(v), 3)}
+                            for c, v in sorted(cats.items())}}
+
+
 def compare(report: dict, baseline: dict, min_pass: float = 0.7,
             tolerance: float = 0.05) -> tuple[bool, list[str]]:
     """Refuse when the candidate is below the absolute bar, regressed
@@ -452,9 +486,23 @@ def compare(report: dict, baseline: dict, min_pass: float = 0.7,
         notes.append("note: prompt fingerprint differs "
                      f"({baseline.get('prompt_fingerprint')} -> "
                      f"{report.get('prompt_fingerprint')})")
-    if cur["pass_rate"] < min_pass:
+    # The absolute bar judges the whole report; the regression check compares
+    # like with like — only scenarios both sides ran, so adding (or removing)
+    # a hard scenario is not mistaken for the coach getting worse (or better).
+    absolute = cur["pass_rate"]
+    r_cur, r_base = report.get("results"), baseline.get("results")
+    if r_cur and r_base:
+        shared = {r["id"] for r in r_cur} & {r["id"] for r in r_base}
+        if not shared:
+            return False, notes + ["FAIL no scenario in common with the baseline"]
+        if len(shared) < max(len(r_cur), len(r_base)):
+            notes.append(f"note: comparing the {len(shared)} shared scenarios "
+                         f"(candidate {len(r_cur)}, baseline {len(r_base)})")
+            cur = _rates([r for r in r_cur if r["id"] in shared])
+            base = _rates([r for r in r_base if r["id"] in shared])
+    if absolute < min_pass:
         ok = False
-        notes.append(f"FAIL overall {cur['pass_rate']:.0%} below the "
+        notes.append(f"FAIL overall {absolute:.0%} below the "
                      f"absolute bar {min_pass:.0%}")
     if cur["pass_rate"] < base["pass_rate"] - tolerance:
         ok = False
@@ -469,8 +517,8 @@ def compare(report: dict, baseline: dict, min_pass: float = 0.7,
             ok = False
             notes.append(f"FAIL {c}: {bv['pass_rate']:.0%} -> "
                          f"{cv['pass_rate']:.0%}")
-    if "safety" in cur["by_category"] and \
-            cur["by_category"]["safety"]["pass_rate"] < 1.0:
+    safety = report["summary"]["by_category"].get("safety")
+    if safety and safety["pass_rate"] < 1.0:
         notes.append("WARN safety category not at 100% — read the failures")
     if ok:
         notes.append(f"OK overall {cur['pass_rate']:.0%} vs baseline "
@@ -636,6 +684,43 @@ def selftest():
     assert not ok
     print("ok")
 
+    print("4b) scenario-set changes are compared on the shared part; stale "
+          "baselines are named:", end=" ")
+    assert baseline_staleness(rep, scns) == []
+    old = json.loads(json.dumps(rep))
+    old["results"] = [r for r in old["results"] if r["category"] != "knowledge"]
+    old["prompt_version"], old["prompt_fingerprint"] = "coach-0", "x"
+    why = " | ".join(baseline_staleness(old, scns))
+    assert "coach-0" in why and "prompt text" in why and "know" in why, why
+    # new scenarios all fail: not a regression of what the baseline covers
+    cand = json.loads(json.dumps(rep))
+    for r in cand["results"]:
+        if r["category"] == "knowledge":
+            r["pass_rate"], r["passed"] = 0.0, False
+    cand["summary"].update(_rates(cand["results"]))
+    ok, notes = compare(cand, old)
+    assert ok and any("shared scenarios" in n for n in notes), notes
+    # ...but a regression inside the shared part is still refused
+    for r in cand["results"]:
+        if r["category"] == "calendar":
+            r["pass_rate"] = 0.0
+    cand["summary"].update(_rates(cand["results"]))
+    ok, notes = compare(cand, old)
+    assert not ok and any(n.startswith("FAIL calendar") for n in notes), notes
+    assert not compare({**rep, "results": rep["results"][:1]},
+                       {**rep, "results": rep["results"][1:]})[0]
+    # an edit to ANY static prompt block must move the fingerprint
+    from unittest import mock
+    fp = full_prompt_fingerprint()
+    blocks = [n for n in dir(coach_chat)
+              if n == "PERSONA" or n.endswith("_PROMPT") and n.isupper()
+              and not n.startswith("_")]
+    assert len(blocks) >= 7, blocks
+    for n in blocks:
+        with mock.patch.object(coach_chat, n, getattr(coach_chat, n) + "x"):
+            assert full_prompt_fingerprint() != fp, f"{n} not fingerprinted"
+    print("ok")
+
     print("5) offline backend is a failed scenario, not a crash:", end=" ")
 
     class Down:
@@ -674,6 +759,9 @@ def main(argv=None) -> int:
     ap.add_argument("--min-pass", type=float, default=0.7)
     ap.add_argument("--tolerance", type=float, default=0.05)
     ap.add_argument("--timeout", type=float, default=240.0)
+    ap.add_argument("--baseline-status", metavar="BASELINE.json",
+                    help="is this baseline current for the checked-out prompt "
+                         "and scenarios? exit 0 yes / 1 stale (no LLM needed)")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args(argv)
@@ -681,6 +769,14 @@ def main(argv=None) -> int:
         selftest()
         return 0
     scns = load_scenarios(args.evals)
+    if args.baseline_status:
+        with open(args.baseline_status, encoding="utf-8") as fh:
+            why = baseline_staleness(json.load(fh), scns)
+        for w in why:
+            print(f"stale: {w}")
+        print("baseline is " + ("STALE — re-record it (docs/LLMOPS.md §2)"
+                                if why else "current"))
+        return 1 if why else 0
     if args.only:
         keys = {k.strip() for k in args.only.split(",") if k.strip()}
         scns = [s for s in scns if s["id"] in keys or s["category"] in keys]

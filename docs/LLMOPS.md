@@ -26,7 +26,7 @@ code; anything not implemented is marked *(proposed)*.
 | Sampling control | `LLMClient(temperature=…, seed=…)`, `COACH_TEMPERATURE` (0.5), `COACH_SEED` | Ollama's default temperature (0.8) makes small models wander off the language rule and the ACTION format; 0.5 keeps them literal. A seed makes evals repeatable. |
 | Prompt layout for speed | `ChatCoach._system` | static blocks first, then history/profile, then the clock and the live session last — llama.cpp reuses the KV cache for the longest unchanged prefix, so the per-call prompt cost is only the volatile tail. |
 | Model stays warm | `docker-compose.yml` `OLLAMA_KEEP_ALIVE=2h` | Ollama unloads an idle model after 5 min by default; a rest longer than that paid the 30 s cold load again. |
-| Eval set | `data/coach_evals.jsonl` (34 scenarios, 8 categories) | declarative: safety, language, grounding, actions, calendar, events, style, injection (prompt-injection and spoofing cases — see [SECURITY.md](SECURITY.md)). Each row is context (history fixture, profile facts, live state, protocols on/off) + the athlete's message + `expect` checks. Add a case by adding a line. |
+| Eval set | `data/coach_evals.jsonl` (39 scenarios, 9 categories) | declarative: safety, language, grounding, actions, calendar, events, style, knowledge, injection (prompt-injection and spoofing cases — see [SECURITY.md](SECURITY.md)). Each row is context (history fixture, profile facts, live state, protocols on/off) + the athlete's message + `expect` checks. Add a case by adding a line. |
 | Eval harness + gate | `coach_eval.py` | builds a `ChatCoach` exactly as the app would (real prompt, real client, temp log/profile files, fake calendar), asks, parses actions, grades, optionally runs the history/calendar tool loop and grades the final answer. Reports per category (JSON + Markdown). `--gate BASELINE.json` refuses regressions: absolute bar (`--min-pass`, 0.7), overall drop > tolerance (0.05), any category drop > 2× tolerance. Exit 0 promoted / 1 refused / 2 error — the classifier gate's contract. |
 | Report / doctor | `python coach_ops.py --report TRACE` / `--doctor` | p50/p95 first-token and total latency, error and cancel counts, flag histogram, action ok/rejected per verb, event drop rate, voice turns (heard→first word p50/p95, transcription, interrupted); doctor checks the backend, lists models, times a 1-token ping (cold vs warm). |
 | CI | `ci.yml` (every push): `coach_ops.py --selftest`, `coach_eval.py --selftest` host + container · `coach-eval.yml` (manual): installs Ollama on the runner, pulls a model, runs the real evals, publishes the report, gates if a baseline is committed | selftests need no LLM; the real eval is a report to read, not a build to block. |
@@ -64,6 +64,24 @@ Windows: `set COACH_TRACE=coach_trace.jsonl` (cmd) or
    model, prompt version + fingerprint, temperature and seed, so a later
    comparison against a different model is flagged as a *note*, not a
    silent apples-to-oranges pass.
+
+### Recording a new baseline
+
+After a prompt version bump or new scenarios the committed baseline is stale;
+CI says so with a warning (`coach_eval.py --baseline-status
+data/coach_eval_baseline.json`, no LLM needed). The nightly gate then compares
+only the scenarios both sides ran — it still catches regressions, but knows
+nothing about the new ones. Record on the same kind of machine that gates,
+i.e. the CI runner:
+
+```bash
+gh workflow run coach-eval.yml -f runs=3 -f gate=false     # ~1 h on CPU
+gh run download --name coach-eval-report                   # when it is done
+mv coach_eval_report.json data/coach_eval_baseline.json    # read the .md first
+```
+
+`runs=3` because Ollama is not bit-reproducible: with one run per scenario a
+single flip moves a 3-scenario category by 33 points.
 
 ### Reading a trace report
 
