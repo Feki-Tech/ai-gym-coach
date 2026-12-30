@@ -8,6 +8,7 @@ venv/
 
 # personal workout data
 workout_log.json
+workout_log.json.*
 references.json
 coach_profile.db
 
@@ -21,6 +22,7 @@ classifier.npz
 classifier.candidate.npz
 *.manifest.json
 *.windows.jsonl
+*.windows.jsonl.clips.json*
 
 # coach LLM trace (local, may contain your questions if COACH_TRACE_TEXT=1)
 # and ad-hoc eval reports; the committed baseline lives in data/

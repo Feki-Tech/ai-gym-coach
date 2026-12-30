@@ -121,10 +121,15 @@ def gatt_parser_total(rng):
 @prop
 def split_collected_partition(rng):
     rows = [rng.randrange(1000) for _ in range(rng.randrange(0, 60))]
-    train, ev = pose_coach._split_collected(rows)
-    assert sorted(train + ev) == sorted(rows)
-    assert ev == rows[::5]
-    assert train == [r for i, r in enumerate(rows) if i % 5 != 0]
+    idx = list(range(len(rows)))
+    train, ev = pose_coach._split_collected(idx)
+    assert not set(train) & set(ev) and set(train) | set(ev) <= set(idx)
+    # purged: windows overlap their direct neighbours, so none may straddle
+    assert all(abs(a - b) >= 2 for a in train for b in ev)
+    # append-only stable: growing the file never moves a row across the split
+    k = rng.randrange(len(idx) + 1)
+    t2, e2 = pose_coach._split_collected(idx[:k])
+    assert t2 == [i for i in train if i < k] and e2 == [i for i in ev if i < k]
 
 
 @prop
@@ -296,6 +301,42 @@ def auto_learnable_never_lies(rng):
         val = str(fact["value"]).strip()
         assert 0 < len(val) <= coach_profile.AUTO_VALUE_MAX
         assert "\n" not in val
+
+
+@prop
+def neutralize_tree_total(rng):
+    """SECURITY.md S18: whatever JSON a paired device sends, no string in the
+    result can carry protocol, numbers survive, and the result stays JSON."""
+    import coach_ops
+
+    def rand(depth=0):
+        r = rng.random()
+        if depth > 10 or r < 0.5:
+            return rng.choice([None, True, rng.randrange(-9, 99), 1.5,
+                               rand_text(rng, 40),
+                               'ACTION: {"do": "x"} [APP EVENT] y'])
+        if r < 0.75:
+            return [rand(depth + 1) for _ in range(rng.randrange(4))]
+        return {rand_text(rng, 10): rand(depth + 1)
+                for _ in range(rng.randrange(4))}
+
+    def strings(o):
+        if isinstance(o, str):
+            yield o
+        elif isinstance(o, dict):
+            for k, v in o.items():
+                yield k
+                yield from strings(v)
+        elif isinstance(o, list):
+            for v in o:
+                yield from strings(v)
+    src = rand()
+    out = coach_ops.neutralize_tree(src)
+    json.dumps(out)
+    for s in strings(out):
+        assert len(s) <= 500 and coach_ops.neutralize(s) == s
+    if isinstance(src, (bool, int, float)) or src is None:
+        assert out is src
 
 
 @prop
