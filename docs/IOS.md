@@ -230,7 +230,143 @@ in the Keychain (`AfterFirstUnlockThisDeviceOnly`); no tokens are kept.
 Empty ids simply hide those buttons, so the CI simulator build needs no
 secrets.
 
-## 8. Suggested next steps
+## 8. The interactive coach on the phone
+
+The LLM coach cannot run on the phone, and it should not lose anything by
+moving: the persona, the retrieval over the knowledge base and the exercise
+catalogue, the safety guardrails, the history/profile tools and the
+behaviour evals all live in Python. So the phone **talks to the desktop
+coach over your Wi‑Fi**:
+
+```bash
+# on the PC, in the ai-gym-coach folder (Ollama running, as for --coach)
+python coach_server.py
+#   Coach server on http://192.168.1.20:7799
+#   Pairing code: 7F3A2C   ← enter both once in the app: home → 💬 → Coach settings
+```
+
+`scripts\start-coach.bat` does all of that with one double-click on
+Windows (starts Ollama, pulls the model on first run, launches the server).
+
+`coach_server.py` (standard library, selftested) exposes the same
+`ChatCoach` the desktop uses: `/chat` and `/event` stream the answer
+sentence by sentence (SSE) with the phone's **live session** attached to
+every message — exercise, phase, reps, last rep's score/tempo/faults, joint
+angle, heart rate, rest/goal/load/program state — plus `/log` (the finished
+set lands in the desktop `workout_log.json`, so the web dashboard and the
+desktop history include phone sessions), `/history`, `/brief`,
+`/knowledge`, `/exercises`, `/profile`. Every request carries the pairing
+code as a bearer token; it is meant for your own network (TLS proxy or VPN
+beyond that). `docker compose up coach-server` runs it next to Ollama.
+
+On the phone, once paired:
+
+- **Talk** button (or the coach panel) opens the chat: type, or **hold the
+  mic** and speak — on-device speech recognition, only the text leaves the
+  phone. Answers stream in and are spoken sentence by sentence; a new
+  question interrupts the old answer (barge-in).
+- The coach **speaks up on its own**: greets you with last session's key
+  point, debriefs every finished set (score trend, dominant fault, one cue)
+  and wraps up the session.
+- The coach **drives the workout** through the same ACTION protocol as the
+  desktop: "switch me to push-ups", "let's do 12 reps", "give me 90
+  seconds", "lower for 3 seconds", "stop correcting me", "I'm on 60 kilos",
+  "plan me a leg workout and start it" → exercise switch, rep goal ring,
+  rest overlay with countdown, tempo cue, cues muted, load logged (volume,
+  estimated 1RM, records), guided program (sets counted, rests run,
+  exercises switched, announcements spoken).
+- The HUD grew to match the desktop: range-of-motion gauge against the
+  exercise's *rep starts / full depth / lockout* lines, the faulty body part
+  turns red on the skeleton, phase in athlete terms (LOWERING / BOTTOM /
+  LIFTING), rep goal ring, load and record-to-beat, program strip, rest
+  overlay, heart-rate zone pill, personal-record cues; buttons for rest,
+  load and the coach.
+
+- **Hands-free by default**: when a coach server is paired, the mic starts
+  listening as the set starts (after the one-time microphone + speech
+  permissions) — just speak, like on the desktop. A pill on the HUD and the
+  chat header show the same five states as the desktop — *listening /
+  hearing you… / thinking… / coach talking / mic off* — with a hint of
+  what you can do, and system sounds mark the mic opening and your
+  sentence being captured (*Mic sounds* in Coach settings). **Interrupt by
+  voice** (on by default) keeps the mic open while the coach talks using
+  the phone's echo cancellation: just talk over it; its own voice leaking
+  back is dropped by an echo filter. Turn it off on a loud speaker: the mic
+  then closes while the coach talks, answers are read two sentences at a
+  time and "more" fetches the rest. Hold-to-talk in the chat sheet remains
+  as a fallback, and everything can still be typed. The contract and the
+  tests behind it: [VOICE.md](VOICE.md).
+- **Pick your devices**: the 🔄 button in the workout screen switches
+  between the phone's cameras (back, front — mirrored like a gym mirror —
+  ultra-wide, telephoto) and, on iOS 17+, **external USB-C cameras**, so a
+  webcam on a tripod can film the set while the phone stays in your hands;
+  the choice persists. The microphone (built-in, AirPods / Bluetooth
+  headset, wired or USB-C) is picked in Coach settings or from the chat
+  sheet's mic menu.
+
+Without a paired server the app still counts, scores and speaks cues on
+its own — the Talk button just points you to the settings.
+
+## 9. Testing on your own iPhone — no Mac, no paid account
+
+Two free routes. Both use a **free Apple ID** (no $99 program): the app is
+signed with a personal certificate, runs for **7 days**, then must be
+refreshed (AltStore does that automatically over Wi‑Fi). Free accounts are
+limited to 3 sideloaded apps and 10 app ids per week, and cannot use
+paid-only capabilities — that is why the sideload build hides **Sign in
+with Apple** (Google/Microsoft sign-in still work) and the **HealthKit**
+capability (personal certificates are usually refused it, and a sideloader
+fails the whole install when it can't provision an entitlement); the Health
+screen then reports the missing entitlement and everything else works. The
+IPA is ad-hoc signed so AltStore/Sideloadly can re-sign it.
+
+### Route A — Windows PC (or Linux/macOS) + AltStore or Sideloadly
+
+1. **Get the IPA.** Every push to `main`/`feat/**` touching `ios/` (or a
+   manual *Run workflow*) runs `.github/workflows/ios-ipa.yml`, which builds
+   an unsigned `GymCoach.ipa` on GitHub's macOS runner. Open the repo →
+   **Actions → ios-ipa → latest run → Artifacts → `GymCoach-unsigned-ipa-…`**
+   and unzip it to get `GymCoach.ipa`. (Client ids for Google/Microsoft
+   sign-in come from the repository secrets `COACH_GOOGLE_IOS_CLIENT_ID` /
+   `COACH_MICROSOFT_CLIENT_ID` — optional.)
+2. **Prepare the iPhone** (iOS 16+): Settings → Privacy & Security →
+   **Developer Mode** → on (appears after the first install attempt on some
+   versions; the phone restarts). Connect the phone by USB and tap *Trust*.
+3. **Install a sideloader on the PC:**
+   - **AltStore** (altstore.io, "Classic"): install *iTunes* and *iCloud*
+     **from Apple's website** (not the Microsoft Store versions), then
+     AltServer. From the AltServer tray icon → *Install AltStore* → pick your
+     iPhone → sign in with your Apple ID (an app-specific password works). On
+     the phone: Settings → General → VPN & Device Management → trust your
+     Apple ID's developer app. Then open **AltStore → My Apps → + → choose
+     GymCoach.ipa**. AltServer refreshes it every week while the PC is on the
+     same Wi‑Fi.
+   - **Sideloadly** (sideloadly.io) is the one-shot alternative: drag the
+     IPA in, enter your Apple ID, *Start*. Its *Advanced options* let you keep
+     the bundle id and, on some versions, enable HealthKit.
+4. **Open the app.** Camera permission prompt → point the phone at a
+   person doing squats. Voice cues, history and the Health screen are all
+   there.
+
+Bundle id note: sideloaders usually append your team id to the bundle id
+(`tech.fekitech.gymcoach.XXXXXXXXXX`); if you configure Microsoft sign-in,
+register that id / redirect `msauth.<bundle id>://auth` in Entra.
+
+### Route B — a Mac with Xcode (free personal team)
+
+Xcode → Settings → Accounts → add your Apple ID → in the project's *Signing
+& Capabilities* pick the **Personal Team**, change the bundle id to something
+unique, remove the *Sign in with Apple* capability, plug the iPhone in and
+press Run. Same 7-day limit; the app is refreshed by running it from Xcode
+again.
+
+### When you do get the $99 membership
+
+Route A/B become unnecessary: `.github/workflows/testflight.yml` signs and
+uploads to TestFlight from CI (§5), with all capabilities including Sign in
+with Apple, 90-day builds and up to 10,000 testers.
+
+## 10. Suggested next steps
 
 - Read the Health snapshot into the LLM coach's context on desktop via the
   MCP bridge (export it from the phone, or sync the workout log).
