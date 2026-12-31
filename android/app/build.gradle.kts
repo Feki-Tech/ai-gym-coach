@@ -60,7 +60,7 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:$camerax")
     implementation("androidx.camera:camera-view:$camerax")
     implementation("androidx.activity:activity-ktx:1.9.3")
-    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.core:core-ktx:1.20.0")
     // Pose landmarks — MediaPipe Tasks Vision (roadmap: "MediaPipe Tasks, Kotlin")
     implementation("com.google.mediapipe:tasks-vision:0.10.14")
 
