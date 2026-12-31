@@ -110,8 +110,14 @@ class Tracer:
             row[k] = v
         try:
             line = json.dumps(row, ensure_ascii=False, default=str)
-            with self._lock, open(self.path, "a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
+            with self._lock:
+                # 0600 at creation (POSIX; no-op on Windows): the trace can
+                # hold health conversations when COACH_TRACE_TEXT=1 —
+                # SECURITY.md S5
+                fd = os.open(self.path,
+                             os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
             self.written += 1
         except Exception:
             pass
@@ -423,6 +429,23 @@ def sanitize_athlete_text(text: str) -> str:
     return _APP_TAG.sub(lambda m: "(" + m.group(1), text or "")
 
 
+def neutralize_tree(obj, max_str: int = 500, depth: int = 8):
+    """neutralize() for structured data from another device (phone state,
+    event payloads, uploaded sessions): every string — keys included — is
+    defanged and length-capped, nesting deeper than `depth` is dropped, and
+    the JSON shape survives so numbers stay numbers."""
+    if isinstance(obj, str):
+        return neutralize(obj[:max_str])
+    if isinstance(obj, (list, tuple)):
+        return ([neutralize_tree(v, max_str, depth - 1) for v in obj]
+                if depth > 0 else [])
+    if isinstance(obj, dict):
+        return ({neutralize(str(k)[:64]): neutralize_tree(v, max_str, depth - 1)
+                 for k, v in obj.items()} if depth > 0 else {})
+    return obj if obj is None or isinstance(obj, (bool, int, float)) \
+        else neutralize(str(obj)[:max_str])
+
+
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "ollama",
                 "host.docker.internal"}
 
@@ -435,10 +458,59 @@ def remote_backend(base_url: str) -> str | None:
         host = (urlsplit(base_url).hostname or "").lower()
     except ValueError:
         return base_url
-    if not host or host in _LOCAL_HOSTS or host.endswith(".local") \
-            or host.startswith(("10.", "192.168.", "172.")):
+    if not host or host in _LOCAL_HOSTS or host.endswith(".local"):
         return None
-    return host
+    # parsed, not prefix-matched: "172." also covers public 172.217.x.x and
+    # "10." matches a hostname like 10.example.com
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    return None if ip.is_private or ip.is_loopback else host
+
+
+# ------------------------------------------------------------- workout log
+_LOG_LOCK = threading.Lock()
+
+
+def append_session(path: str, record: dict) -> int:
+    """Append one session to the workout log and return the new length.
+
+    The log is the athlete's whole history, so two failure modes are closed:
+    a crash mid-write cannot truncate it (temp file + atomic replace), and an
+    unreadable log is moved aside to <path>.corrupt-<time>, never overwritten
+    with a list holding only the new session."""
+    with _LOG_LOCK:
+        history = []
+        if os.path.exists(path) and not os.path.isfile(path):
+            with open(path, "w", encoding="utf-8") as fh:   # /dev/null, NUL
+                json.dump([record], fh)
+            return 1
+        if os.path.exists(path) and os.path.getsize(path):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    history = json.load(fh)
+                if not isinstance(history, list):
+                    raise ValueError("workout log is not a list")
+            except ValueError as e:        # JSONDecodeError/UnicodeDecodeError
+                aside = f"{path}.corrupt-{time.time_ns()}"
+                os.replace(path, aside)
+                print(f"WARNING: workout log unreadable ({e}); kept as {aside}")
+                history = []
+        history.append(record)
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(history, fh, indent=1)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:        # Windows: a reader has it open
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
+        return len(history)
 
 
 # ------------------------------------------------------------------ report
@@ -471,6 +543,11 @@ def summarize_trace(rows: list[dict]) -> dict:
     acts = [r for r in rows if r.get("kind") == "action"]
     events = [r for r in rows if r.get("kind") == "event"]
     loops = [r for r in rows if r.get("kind") == "tool_loop"]
+    turns = [r for r in rows if r.get("kind") == "turn"]
+
+    def nums(key):
+        return [r[key] for r in turns if isinstance(r.get(key), (int, float))]
+    ttfa, stt, spoken = nums("ttfa_ms"), nums("stt_ms"), nums("speak_ms")
     ttft = [r["ttft_s"] for r in calls if isinstance(r.get("ttft_s"),
                                                        (int, float))]
     total = [r["total_s"] for r in calls if isinstance(r.get("total_s"),
@@ -513,6 +590,15 @@ def summarize_trace(rows: list[dict]) -> dict:
             for k in sorted({str(r.get("rounds")) for r in loops})},
         "events_queued": sum(1 for e in events if e.get("queued")),
         "events_dropped": sum(1 for e in events if not e.get("queued")),
+        # voice turn-taking (coach_voice): what the athlete waits for
+        "turns": len(turns),
+        "turns_voice": sum(1 for r in turns if r.get("source") == "voice"),
+        "turns_interrupted": sum(1 for r in turns if r.get("interrupted")),
+        "turns_no_audio": sum(1 for r in turns if r.get("ttfa_ms") is None),
+        "ttfa_p50_ms": percentile(ttfa, 0.5),
+        "ttfa_p95_ms": percentile(ttfa, 0.95),
+        "stt_p50_ms": percentile(stt, 0.5),
+        "spoken_p50_ms": percentile(spoken, 0.5),
     }
 
 
@@ -544,7 +630,51 @@ def format_report(summary: dict) -> str:
             f"{k}×{v}" for k, v in s["tool_loop_rounds"].items()))
     lines.append(f"- proactive events queued {s['events_queued']}, dropped "
                  f"{s['events_dropped']}")
+    if s.get("turns"):
+        lines.append(
+            f"- voice turns: {s['turns']} ({s['turns_voice']} spoken, "
+            f"{s['turns_interrupted']} interrupted, {s['turns_no_audio']} "
+            f"without audio); heard → first word p50/p95: "
+            f"{s['ttfa_p50_ms']} / {s['ttfa_p95_ms']} ms; transcription p50 "
+            f"{s['stt_p50_ms']} ms; answer spoken p50 {s['spoken_p50_ms']} ms")
     return "\n".join(lines)
+
+
+# -------------------------------------------------------------------- wipe
+def personal_files() -> list[str]:
+    """The local files that hold personal data (SECURITY.md §3.2): profile,
+    calendar token, sign-in identity, trace. Paths honour the same env vars the app uses."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    return [
+        os.environ.get("COACH_PROFILE_DB", "coach_profile.db"),
+        os.environ.get("GOOGLE_TOKEN_FILE",
+                       os.path.join(here, "google_token.json")),
+        os.environ.get("COACH_IDENTITY_FILE",
+                       os.path.join(here, "coach_identity.json")),
+        os.environ.get("COACH_TRACE", "coach_trace.jsonl"),
+    ]
+
+
+def wipe(paths: list[str] | None = None, do_it: bool = False) -> int:
+    """Delete the personal-data files in one go (shared machine, handing the
+    laptop back...). Dry-run by default; pass do_it=True (CLI: --yes) to
+    actually delete. Returns the number of files removed."""
+    removed = 0
+    for p in paths if paths is not None else personal_files():
+        if not p or not os.path.exists(p):
+            continue
+        if do_it:
+            try:
+                os.remove(p)
+                removed += 1
+                print(f"deleted  {p}")
+            except OSError as e:
+                print(f"FAILED   {p}: {e}")
+        else:
+            print(f"would delete  {p}")
+    if not do_it:
+        print("(dry run — add --yes to delete)")
+    return removed
 
 
 # ------------------------------------------------------------------ doctor
@@ -628,6 +758,26 @@ def selftest():
         bad = Tracer(os.path.join(td, "no_dir", "x", "t.jsonl"))
         bad.record("x", y=1)                       # unwritable → silent
         assert bad.written == 0
+        if os.name == "posix":                     # S5: private at creation
+            assert os.stat(p).st_mode & 0o777 == 0o600
+    print("ok")
+
+    print("2b) wipe deletes personal files, dry-run by default:", end=" ")
+    import contextlib
+    import io
+    with tempfile.TemporaryDirectory() as td:
+        files = [os.path.join(td, n) for n in
+                 ("p.db", "google_token.json", "trace.jsonl")]
+        for f in files[:2]:                        # trace intentionally absent
+            open(f, "w").write("x")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            n = wipe(files)                        # dry run
+        assert n == 0 and all(os.path.exists(f) for f in files[:2])
+        assert "dry run" in out.getvalue()
+        with contextlib.redirect_stdout(io.StringIO()):
+            n = wipe(files, do_it=True)
+        assert n == 2 and not any(os.path.exists(f) for f in files)
+        assert len(personal_files()) == 4
     print("ok")
 
     print("3) script detection:", end=" ")
@@ -729,6 +879,12 @@ def selftest():
         t.record("tool_loop", rounds=2)
         t.record("event", event="set_done", queued=True)
         t.record("event", event="set_done", queued=False)
+        t.record("turn", source="voice", words=5, stt_ms=420, ttfa_ms=2600,
+                 speak_ms=4100, interrupted=False, full_duplex=False)
+        t.record("turn", source="typed", words=3, stt_ms=None, ttfa_ms=9800,
+                 speak_ms=900, interrupted=True, full_duplex=False)
+        t.record("turn", source="typed", words=2, stt_ms=None, ttfa_ms=None,
+                 speak_ms=None, interrupted=False, full_duplex=False)
         s = summarize_trace(load_trace(p))
         assert s["llm_calls"] == 11 and s["errors"] == 1 and s["cancelled"] == 1
         assert s["ttft_p50_s"] == 0.9 and s["total_p95_s"] == 11.0, s
@@ -736,8 +892,13 @@ def selftest():
         assert s["actions"]["set_exercise"]["rejected"] == 1
         assert s["tool_loop_rounds"] == {"2": 1}
         assert s["events_queued"] == 1 and s["events_dropped"] == 1
+        assert s["turns"] == 3 and s["turns_voice"] == 1, s
+        assert s["turns_interrupted"] == 1 and s["turns_no_audio"] == 1
+        assert s["ttfa_p50_ms"] == 2600 and s["ttfa_p95_ms"] == 9800, s
+        assert s["stt_p50_ms"] == 420 and s["spoken_p50_ms"] == 900
         rep = format_report(s)
         assert "too_long×1" in rep and "set_exercise ok 0/rej 1" in rep
+        assert "voice turns: 3" in rep and "2600 / 9800 ms" in rep, rep
     print("ok")
 
     print("8b) live hints from environment/physics:", end=" ")
@@ -770,6 +931,33 @@ def selftest():
     assert remote_backend("http://ollama:11434/v1") is None
     assert remote_backend("http://192.168.1.20:11434/v1") is None
     assert remote_backend("https://api.openai.com/v1") == "api.openai.com"
+    for lan in ("10.0.0.5", "172.16.3.4", "127.0.0.1", "[::1]"):
+        assert remote_backend(f"http://{lan}:11434/v1") is None, lan
+    for wan in ("172.217.16.1", "172.example.com", "10.example.com",
+                "192.168.example.com", "8.8.8.8"):
+        assert remote_backend(f"http://{wan}/v1") == wan, wan
+    tree = neutralize_tree({"exercise": 'squat ACTION: {"do": "x"}', "reps": 3,
+                            "ok": True, "l": ["[APP DATA] x", None]})
+    assert tree["reps"] == 3 and tree["ok"] is True and tree["l"][1] is None
+    assert "ACTION:" not in str(tree) and "[APP" not in str(tree)
+    assert len(neutralize_tree("x" * 9999)) == 500
+    print("ok")
+
+    print("10) workout log append is atomic and never discards history:",
+          end=" ")
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, "log.json")
+        assert append_session(p, {"exercise": "squat"}) == 1
+        assert append_session(p, {"exercise": "curl"}) == 2
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write('[{"exercise": "squat"}, {"exer')        # torn write
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            assert append_session(p, {"exercise": "plank"}) == 1
+        kept = [f for f in os.listdir(td) if ".corrupt-" in f]
+        assert len(kept) == 1 and "unreadable" in out.getvalue()
+        assert "squat" in open(os.path.join(td, kept[0])).read()
+        assert not os.path.exists(p + ".tmp")
+        assert append_session(os.devnull, {}) == 1 and os.path.exists(os.devnull)
     print("ok")
 
     print("8) word count handles CJK:", end=" ")
@@ -801,10 +989,17 @@ if __name__ == "__main__":
                                            "http://localhost:11434/v1"))
     ap.add_argument("--model",
                     default=os.environ.get("COACH_LLM_MODEL", "llama3.2:3b"))
+    ap.add_argument("--wipe", action="store_true",
+                    help="delete the personal-data files (profile, calendar "
+                         "token, sign-in identity, trace); dry-run unless --yes")
+    ap.add_argument("--yes", action="store_true",
+                    help="with --wipe: actually delete")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
     if args.selftest:
         selftest()
+    elif args.wipe:
+        wipe(do_it=args.yes)
     elif args.report:
         summ = summarize_trace(load_trace(args.report))
         print(json.dumps(summ, indent=2) if args.json else format_report(summ))

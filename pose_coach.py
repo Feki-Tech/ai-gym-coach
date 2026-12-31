@@ -436,12 +436,20 @@ def _read_collected(path: str | None) -> list[tuple[str, list[float]]]:
 
 
 def _split_collected(rows: list) -> tuple[list, list]:
-    """(train, eval) — every 5th row is reserved for the harness, by position,
-    so the same file always splits the same way and eval rows never train.
+    """(train, eval) — a purged block split, by position, so the same file
+    always splits the same way: of every 10 rows, 0-1 are reserved for the
+    harness, 3-8 train, and 2 and 9 are dropped.
+
+    The dropped rows are the point. A window spans 2 s and one is taken every
+    second, so neighbouring rows share half their frames; without the gap
+    every eval row would have a near-duplicate in training and real accuracy
+    would read too high. This removes the overlap, not the fact that both
+    sides show the same person on the same day — for that, hold out a whole
+    session (collect_session.py --holdout).
     Corollary: only ever APPEND to a --collect file; deleting or reordering
     rows reshuffles the split and leaks former eval rows into training."""
-    return ([r for i, r in enumerate(rows) if i % 5 != 0],
-            [r for i, r in enumerate(rows) if i % 5 == 0])
+    return ([r for i, r in enumerate(rows) if 3 <= i % 10 <= 8],
+            [r for i, r in enumerate(rows) if i % 10 < 2])
 
 
 def _row_key(x) -> str:
@@ -643,11 +651,13 @@ def candidate_path(model_path: str) -> str:
 
 
 def build_dataset(samples_per_class: int = 120, seed: int = 0,
-                  collected: str | None = None):
+                  collected: str | None = None,
+                  eval_file: str | None = EVAL_FILE):
     """Synthetic windows for every class + the TRAINING share of any real
     labeled windows recorded by --collect (JSONL rows {"label":..., "x":[...]}).
-    Every 5th collected row is reserved for the eval harness and never trains
-    (_split_collected), so harness numbers stay honest on real data too."""
+    Rows reserved for the eval harness never train (_split_collected), and
+    neither does any row that is in the committed eval set, whatever file it
+    arrives in — so harness numbers stay honest on real data too."""
     if collected and os.path.abspath(collected) == os.path.abspath(EVAL_FILE):
         raise ValueError(
             f"--collect must not point at the committed eval set ({EVAL_FILE})"
@@ -659,6 +669,8 @@ def build_dataset(samples_per_class: int = 120, seed: int = 0,
             X.append(window_features(synth_frames(ex, rng)))
             y.append(ci)
     train_rows, _ = _split_collected(_read_collected(collected))
+    judged = {_row_key(x) for _, x in _read_collected(eval_file)}
+    train_rows = [r for r in train_rows if _row_key(r[1]) not in judged]
     for label, x in train_rows:
         X.append(np.asarray(x, dtype=float))
         y.append(ML_CLASSES.index(label))
@@ -719,7 +731,7 @@ def train_classifier(model_path: str = MODEL_FILE,
     """Train the classifier, evaluate it on the fixed harness, and save the
     weights WITH a manifest recording exactly what produced them. Returns the
     harness accuracy. No gating here — promote_classifier is the gate."""
-    X, y, n_real = build_dataset(samples_per_class, seed, collected)
+    X, y, n_real = build_dataset(samples_per_class, seed, collected, eval_file)
     idx = np.random.default_rng(seed).permutation(len(X))
     model = TinyMLP(seed=seed).fit(X[idx], y[idx], epochs=epochs)
 
@@ -825,8 +837,11 @@ def promote_classifier(model_path: str = MODEL_FILE,
 
 
 def export_eval_windows(collected: str, out: str = EVAL_FILE,
-                        per_class: int = 10) -> int:
+                        per_class: int = 10, holdout: bool = False) -> int:
     """Move a balanced sample of REAL windows into the committed eval set.
+
+    holdout=True: the file is a session that never trains, so every row is
+    eligible and the sample is spread evenly over the session.
 
     Only the reserved slice of the --collect file is eligible — rows that
     already never train — so committing them cannot leak training data into
@@ -837,6 +852,15 @@ def export_eval_windows(collected: str, out: str = EVAL_FILE,
         print(f"No usable rows in {collected}")
         return 0
     _, reserved = _split_collected(rows)
+    if holdout:
+        by_label: dict[str, list] = {}
+        for r in rows:
+            by_label.setdefault(r[0], []).append(r)
+        reserved = []
+        for rs in by_label.values():
+            step = max(len(rs) / per_class, 1.0)
+            reserved += [rs[int(i * step)]
+                         for i in range(min(per_class, len(rs)))]
     have: set[str] = {_row_key(x) for _, x in _read_collected(out)}
     taken: dict[str, int] = {}
     fresh = []
@@ -853,7 +877,8 @@ def export_eval_windows(collected: str, out: str = EVAL_FILE,
             for row in fresh:
                 fh.write(json.dumps(row) + "\n")
     total = len(_read_collected(out))
-    print(f"Exported {len(fresh)} window(s) from the reserved slice of "
+    src = "held-out session" if holdout else "reserved slice of"
+    print(f"Exported {len(fresh)} window(s) from the {src} "
           f"{collected} -> {out} (now {total} total). Review the diff, then "
           "commit — these rows judge every future model.")
     for label in sorted(taken):
@@ -1248,16 +1273,8 @@ class WorkoutLog:
             s["summary"]["e1rm_kg"] = estimated_1rm(reps)
         if extra_summary:              # e.g. avg_hr/peak_hr from sensors
             s["summary"].update(extra_summary)
-        history = []
-        if os.path.exists(self.path):
-            try:
-                with open(self.path, encoding="utf-8") as fh:
-                    history = json.load(fh)
-            except (json.JSONDecodeError, OSError):
-                history = []
-        history.append(s)
-        with open(self.path, "w", encoding="utf-8") as fh:
-            json.dump(history, fh, indent=1)
+        import coach_ops
+        coach_ops.append_session(self.path, s)
         return s
 
     @staticmethod
@@ -1629,7 +1646,7 @@ def run(exercise: str, video: str | None, use_voice: bool, log_path: str,
         model_file: str = MODEL_FILE, collect: str | None = None,
         program: str | None = None, sensors: str | None = None,
         camera: int | str = 0, mirror: bool = True,
-        load_kg: float | None = None):
+        load_kg: float | None = None, headset: bool = False):
     try:
         import cv2
     except ImportError:
@@ -1807,10 +1824,15 @@ def run(exercise: str, video: str | None, use_voice: bool, log_path: str,
             speak=voice.say_chat, stop_speaking=voice.interrupt,
             tts_active=voice.is_speaking, hands_free=not headless,
             log_path=log_path,
-            on_action=lambda a: apply_chat_action(a, session_cfg))
-        if not headless:
+            on_action=lambda a: apply_chat_action(a, session_cfg),
+            full_duplex=headset)
+        if not headless and headset:
+            print("Headset mode: the mic stays open while the coach talks — "
+                  "just talk over it to interrupt ('c' works too).")
+        elif not headless:
             print("Press 'c' in the video window to interrupt the coach "
-                  "and ask right away.")
+                  "and ask right away; say 'more' to hear the rest of a "
+                  "long answer (--headset: interrupt by voice).")
         # opening line: connect to last time ("last session your knees
         # caved — watch that today"). Skipped silently on first-ever run.
         brief = coach_chat.last_session_brief(
@@ -1861,7 +1883,8 @@ def run(exercise: str, video: str | None, use_voice: bool, log_path: str,
                          f"{pst['set']}/{pst['sets']} · {pst['target']}")
         chat_info = None
         if chat:
-            chat_info = {"status": chat.status, "level": chat.mic_level,
+            chat_info = {"status": chat.status, "label": chat.label,
+                         "hint": chat.hint, "level": chat.mic_level,
                          "user": getattr(chat, "hud_user", None),
                          "reply": getattr(chat, "hud_reply", "")}
         vel_ratio = (1.0 - fatigue.loss) if len(fatigue.vels) >= 4 else None
@@ -2733,7 +2756,7 @@ def selftest():
                 fh.write(json.dumps({"label": ex, "x": x}) + "\n")
         ev = os.path.join(td, "eval_windows.jsonl")
 
-        # export: only reserved rows (positions 0,5) leave; rerun is a no-op
+        # export: only reserved rows (positions 0,1) leave; rerun is a no-op
         with redirect_stdout(io.StringIO()):
             n = export_eval_windows(col, ev)
             assert n == 2 and export_eval_windows(col, ev) == 0
@@ -2756,6 +2779,25 @@ def selftest():
         assert r2["n_real"] == 2                     # committed set alone
         assert evaluate_classifier(m, samples_per_class=5,
                                    eval_file=None)["real_overall"] is None
+
+        # held-out session: every row eligible, sample spread over the file
+        ho, ev2 = os.path.join(td, "ho.jsonl"), os.path.join(td, "ev2.jsonl")
+        with open(ho, "w", encoding="utf-8") as fh:
+            for _ in range(20):
+                x = [float(v) for v in window_features(
+                    synth_frames("squat", rng))]
+                fh.write(json.dumps({"label": "squat", "x": x}) + "\n")
+        with redirect_stdout(io.StringIO()):
+            assert export_eval_windows(ho, ev2, per_class=5, holdout=True) == 5
+            assert export_eval_windows(ho, ev2, per_class=5, holdout=True) == 0
+        allrows = [_row_key(x) for _, x in _read_collected(ho)]
+        picked = [allrows.index(_row_key(x)) for _, x in _read_collected(ev2)]
+        assert picked == [0, 4, 8, 12, 16], picked
+        # ...and passing that file to training by mistake cannot leak it
+        n_all = build_dataset(1, collected=ho, eval_file=None)[2]
+        n_safe = build_dataset(1, collected=ho, eval_file=ev2)[2]
+        lost = sum(3 <= i % 10 <= 8 for i in picked)
+        assert (n_all, n_safe) == (12, 12 - lost) and lost == 3, (n_all, n_safe)
 
         # the committed eval set must never train
         try:
@@ -3017,6 +3059,12 @@ if __name__ == "__main__":
                     help="conversational LLM coach: hands-free mic (just "
                          "speak), typed questions, or 'c' to interrupt "
                          "(see docs/COACH.md)")
+    ap.add_argument("--headset", action="store_true",
+                    default=os.environ.get("COACH_HEADSET", "") == "1",
+                    help="--coach with earbuds/headset: the mic stays open "
+                         "while the coach talks so you interrupt by voice "
+                         "(env COACH_HEADSET=1; python coach_voice.py "
+                         "--echo-check tells you if it is safe on speakers)")
     ap.add_argument("--record-reference", action="store_true",
                     help="save this set's best rep as the golden reference; "
                          "future sessions score every rep against it (DTW)")
@@ -3126,4 +3174,5 @@ if __name__ == "__main__":
             reference_file=args.reference_file, detector_kind=args.detector,
             model_file=args.model_file, collect=args.collect,
             program=args.program, sensors=args.sensors, camera=camera,
-            mirror=not args.no_mirror, load_kg=args.load)
+            mirror=not args.no_mirror, load_kg=args.load,
+            headset=args.headset)

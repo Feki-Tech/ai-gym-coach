@@ -5,6 +5,18 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// CI passes the tag's version (android-v0.2.1 -> 0.2.1); versionCode is
+// derived so a newer tag always installs over an older one.
+val appVersion = System.getenv("GYMCOACH_VERSION")?.takeIf { it.isNotBlank() } ?: "0.1.0"
+val appVersionCode = appVersion.split(".").map { it.toInt() }
+    .let { (major, minor, patch) -> major * 10000 + minor * 100 + patch }
+
+// Android only updates an installed app when the signature matches. Without
+// this keystore every CI runner signs with its own throwaway debug key
+// (scripts/android-signing-setup.sh creates the key and the CI secrets).
+val stableKeystore = System.getenv("GYMCOACH_KEYSTORE")
+    ?.takeIf { it.isNotBlank() && file(it).exists() }
+
 android {
     namespace = "com.fekitech.gymcoach"
     compileSdk = 35
@@ -13,8 +25,18 @@ android {
         applicationId = "com.fekitech.gymcoach"
         minSdk = 26 // XML-only adaptive icon; MediaPipe Tasks needs 24+
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = appVersionCode
+        versionName = appVersion
+    }
+
+    if (stableKeystore != null) {
+        signingConfigs.getByName("debug") {
+            storeFile = file(stableKeystore)
+            storeType = "pkcs12"
+            storePassword = System.getenv("GYMCOACH_KEYSTORE_PASSWORD")
+            keyAlias = "gymcoach"
+            keyPassword = System.getenv("GYMCOACH_KEYSTORE_PASSWORD")
+        }
     }
 
     buildTypes {

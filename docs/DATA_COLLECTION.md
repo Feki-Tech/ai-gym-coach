@@ -21,8 +21,10 @@ train/eval split (`_split_collected`), `--export-eval`, `--collect-report`.
   angles and torso-normalized travel over the window. No images, no
   landmarks, no timestamps, no identity. This is why a small labeled set is
   safe to commit.
-- Every 5th row (positions 0, 5, 10, …) is **reserved for the harness and
-  never trains**. The split is positional: only ever APPEND to a collect
+- Of every 10 rows, positions 0–1 are **reserved for the harness and never
+  train**, 3–8 train, and 2 and 9 are dropped: a window spans 2 s and one is
+  taken every second, so direct neighbours share half their frames, and
+  without the gap each eval row would have a near-copy in training. The split is positional: only ever APPEND to a collect
   file. Deleting or reordering rows reshuffles the split and leaks former
   eval rows into training.
 - `--collect data/eval_windows.jsonl` is refused by the CLI and by
@@ -49,6 +51,23 @@ room, your actual form on tired sets. For `lunge` and `curl` record both
 left- and right-leading; for `plank` record both forearm and straight-arm
 variants (the generator emits both). `bench` stays manual-only
 (see `AutoDetector`) — don't record it.
+
+## The short way: a folder of clips
+
+Film each exercise once per session, 60–90 s, and name the file after it
+(`squat.mp4`, `push-up_2.mov`, …). Then:
+
+```bash
+python collect_session.py day1/            # training windows -> me.windows.jsonl
+python collect_session.py day2/ --train    # more of them, and retrain (gated)
+python collect_session.py day3/ --holdout  # never trains; -> data/eval_windows.jsonl
+```
+
+Already processed clips are skipped, and a clip can be training **or**
+holdout, never both. The holdout session is the number to trust: the split
+inside one file removes overlapping windows, but both sides still show the
+same person, clothes, room and camera angle. A different day — better, a
+second person — measures generalization.
 
 ## Volume plan
 
@@ -98,5 +117,5 @@ they cannot be inverted to video, poses, or a person, and they carry no
 timing or session metadata. Workout logs, profiles, references and raw
 collect files stay local (gitignored) per the local-first stance
 (docs/INFRA.md §2). Only the curated eval sample, taken exclusively from the
-already-reserved harness slice, is versioned — so the model gate everywhere
+already-reserved harness slice or a held-out session, is versioned — so the model gate everywhere
 judges on real movement without anyone's training data leaving their machine.

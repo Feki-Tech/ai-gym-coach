@@ -3,9 +3,11 @@ name: Android
 # Build + test the Android app and publish a sideloadable APK.
 #
 # Distribution is deliberately store-free for now: every run uploads the
-# debug APK (signed with the auto-generated debug key, installable on any
-# Android device with "install unknown apps" enabled) as a workflow artifact,
-# and a tag push `android-v*` attaches it to a public GitHub Release so it
+# debug APK (installable on any Android device with "install unknown apps"
+# enabled) as a workflow artifact. It is signed with the project key when the
+# ANDROID_KEYSTORE_* secrets exist (scripts/android-signing-setup.sh), else
+# with the runner's throwaway key - which works once, but a later APK then
+# refuses to install over it. A tag push `android-v*` attaches it to a public GitHub Release so it
 # can be downloaded straight from a phone browser. iPhones cannot sideload
 # an APK — the iOS app's TestFlight pipeline (testflight.yml) is the
 # store-free path there.
@@ -48,7 +50,28 @@ jobs:
           chmod +x gradlew
           ./gradlew test
 
+      - name: Version from tag
+        if: startsWith(github.ref, 'refs/tags/android-v')
+        run: |
+          v="${GITHUB_REF_NAME#android-v}"
+          [[ "$v" =~ ^[0-9]{1,3}\.[0-9]{1,2}\.[0-9]{1,2}$ ]] \
+            || { echo "::error::tag must look like android-v1.2.3"; exit 1; }
+          echo "GYMCOACH_VERSION=$v" >> "$GITHUB_ENV"
+
+      - name: Signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/gymcoach.p12"
+            echo "GYMCOACH_KEYSTORE=$RUNNER_TEMP/gymcoach.p12" >> "$GITHUB_ENV"
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "::warning::no ANDROID_KEYSTORE_B64 secret - this release is signed with a throwaway key and cannot be updated in place"
+          fi
+
       - name: Build debug APK
+        env:
+          GYMCOACH_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: ./gradlew assembleDebug
 
       - name: Upload APK artifact
@@ -57,8 +80,23 @@ jobs:
           name: gymcoach-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
 
+      - name: Name the release APK, write notes
+        if: startsWith(github.ref, 'refs/tags/android-v')
+        run: |
+          apk="gymcoach-$GYMCOACH_VERSION.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$apk"
+          {
+            echo "Sideload: open \`$apk\` on the phone and allow \"install unknown apps\" for the browser."
+            echo "Android 8.0 or newer. Details: android/README.md"
+            echo
+            echo "SHA-256: \`$(sha256sum "$apk" | cut -d' ' -f1)\`"
+          } > release-notes.md
+
       - name: Attach APK to release (android-v* tags)
         if: startsWith(github.ref, 'refs/tags/android-v')
         uses: softprops/action-gh-release@v2
         with:
-          files: android/app/build/outputs/apk/debug/app-debug.apk
+          name: Gym Coach for Android ${{ env.GYMCOACH_VERSION }}
+          body_path: android/release-notes.md
+          files: android/gymcoach-*.apk
+          fail_on_unmatched_files: true

@@ -1,0 +1,25 @@
+name: PR base
+
+# Merging a stacked PR into the branch below it looks like success, but the
+# change never reaches main: #15, #19, #20 and #21 were lost to that for
+# months. This check stays red until the PR targets main; 'edited' re-runs it
+# when the base is changed on the PR page.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited]
+
+permissions: {}
+
+jobs:
+  targets-main:
+    name: targets main
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          if [ "$BASE" != main ]; then
+            echo "::error::This PR merges into '$BASE', not main. Merge the PR below it first, then change the base to main (Edit, next to the title)."
+            exit 1
+          fi

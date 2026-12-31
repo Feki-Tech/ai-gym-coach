@@ -20,3 +20,4 @@ workout_log.json
 !data/exercises.json
 !data/knowledge/
 !data/knowledge/**
+!data/voice_scenarios.jsonl
