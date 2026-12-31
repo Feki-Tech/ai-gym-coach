@@ -16,7 +16,7 @@ jobs:
     name: Build, sign & upload to TestFlight
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check secrets
         env:
