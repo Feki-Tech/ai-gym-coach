@@ -62,7 +62,7 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.9.3")
     implementation("androidx.core:core-ktx:1.13.1")
     // Pose landmarks — MediaPipe Tasks Vision (roadmap: "MediaPipe Tasks, Kotlin")
-    implementation("com.google.mediapipe:tasks-vision:0.10.14")
+    implementation("com.google.mediapipe:tasks-vision:1.5.0")
 
     testImplementation("junit:junit:4.13.2")
     // parity replay reads data/parity_fixtures.json (org.json is part of
