@@ -94,7 +94,7 @@ jobs:
 
       - name: Attach APK to release (android-v* tags)
         if: startsWith(github.ref, 'refs/tags/android-v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           name: Gym Coach for Android ${{ env.GYMCOACH_VERSION }}
           body_path: android/release-notes.md
